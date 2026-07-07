@@ -9,8 +9,8 @@
 import { defineRoom } from '@plot/handler';
 import {
   type BlobWorld,
-  randomPoint,
   resolveEat,
+  spawnPoint,
   stepMove,
 } from './logic';
 
@@ -28,7 +28,7 @@ export const handler = defineRoom<BlobWorld, BlobMsg>({
   },
   tickRate: 20,
   onJoin(player, ctx) {
-    ctx.state.positions[player.id] = randomPoint();
+    ctx.state.positions[player.id] = spawnPoint();
     ctx.state.mass[player.id] = START_MASS;
   },
   onMessage(player, msg, ctx) {
