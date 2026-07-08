@@ -20,6 +20,12 @@ type BlobMsg = { kind: 'move'; dx: number; dy: number; dt: number };
 /** Starting mass for a freshly-spawned blob. */
 const START_MASS = 12;
 
+/** How often (in ticks, at 20 Hz) to report scores to the leaderboard. Reporting
+ *  every tick would be 20 × player-count submits/sec — enough to hammer the
+ *  backend. Every 100 ticks = one submit per player per 5s, which is plenty for
+ *  a live standings board. */
+const LEADERBOARD_EVERY_TICKS = 100;
+
 export const handler = defineRoom<BlobWorld, BlobMsg>({
   initialState: { positions: {}, mass: {}, pellets: [] },
   channels: {
@@ -33,6 +39,10 @@ export const handler = defineRoom<BlobWorld, BlobMsg>({
   },
   onMessage(player, msg, ctx) {
     if (msg.kind !== 'move') return;
+    // Reject non-finite input (NaN/Infinity from a buggy or hostile client) —
+    // a single bad move would otherwise turn the position into NaN and corrupt
+    // collision, rendering, and leaderboard scores irrecoverably.
+    if (!Number.isFinite(msg.dx) || !Number.isFinite(msg.dy) || !Number.isFinite(msg.dt)) return;
     const pos = ctx.state.positions[player.id];
     if (pos === undefined) return;
     const mass = ctx.state.mass[player.id] ?? START_MASS;
@@ -45,9 +55,17 @@ export const handler = defineRoom<BlobWorld, BlobMsg>({
     );
   },
   onTick(ctx) {
-    resolveEat(ctx.state, (id, score) => {
-      void ctx.leaderboard('blobs').submit(id, score);
-    });
+    const w = ctx.state as BlobWorld & { _tick?: number };
+    w._tick = (w._tick ?? 0) + 1;
+    const report = w._tick % LEADERBOARD_EVERY_TICKS === 0;
+    resolveEat(
+      ctx.state,
+      report
+        ? (id, score) => {
+            void ctx.leaderboard('blobs').submit(id, score);
+          }
+        : undefined,
+    );
   },
   onLeave(player, ctx) {
     delete ctx.state.positions[player.id];

@@ -420,6 +420,14 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
   const poll = window.setInterval(doRender, 200);
 
   // ---- Connect --------------------------------------------------------
+  //
+  // Caption Clash uses the low-level `plot.join()` API on purpose (Blobs and
+  // Siege use the managed `plot.play()` instead). This is a turn-based, lobby
+  // game: there is no local player to *predict* and no continuous remote motion
+  // to *interpolate* — it just reads the authoritative snapshot from
+  // `room.currentState` and re-renders on change. `plot.play()`'s prediction +
+  // interpolation + frame loop would be dead weight here, so the raw event-
+  // driven Room API is the right fit and the clearer teaching example.
 
   void (async () => {
     const plot = new Plot({ appKey: config.appKey, appId: config.appId, playerId: config.playerId, apiUrl: config.apiUrl });
