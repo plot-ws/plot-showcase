@@ -41,6 +41,25 @@ function makeRand(seed: number): () => number {
   };
 }
 
+/** Ticks (at 20 Hz) to hold the WIN/DEFEAT screen before auto-restarting. */
+const RESTART_DELAY_TICKS = 20 * 4;
+
+/** Reset the world to a fresh siege (base full, wave 1, no enemies), keeping
+ *  the connected players — respawned at full health. Used when the first player
+ *  enters a stale room and to auto-restart after a finished game, so a
+ *  persistent room is never stuck on an old result. */
+function resetWorld(s: State): void {
+  s.enemies = {};
+  s.baseHp = 100;
+  s.wave = 1;
+  s.score = 0;
+  s.phase = 'playing';
+  (s as State & { _spawned?: number; _restartAt?: number })._spawned = 0;
+  (s as State & { _restartAt?: number })._restartAt = undefined;
+  let i = 0;
+  for (const id in s.players) s.players[id] = { pos: spawnPlayerPos(i++), hp: 100 };
+}
+
 /** Place a new player near the base but offset so they don't all stack. */
 function spawnPlayerPos(index: number): { x: number; y: number } {
   const angle = (index * Math.PI) / 4;
@@ -67,6 +86,9 @@ export default defineRoom<State, Msg>({
 
   onJoin(player, ctx: HandlerContext<State>) {
     const index = Object.keys(ctx.state.players).length;
+    // First player into a room starts a fresh siege — otherwise they'd inherit
+    // a persistent room's stale/finished state (e.g. a base left destroyed).
+    if (index === 0) resetWorld(ctx.state);
     ctx.state.players[player.id] = { pos: spawnPlayerPos(index), hp: 100 };
   },
 
@@ -81,6 +103,21 @@ export default defineRoom<State, Msg>({
   onTick(ctx: HandlerContext<State>) {
     const s = ctx.state;
     s.tick += 1;
+
+    // Auto-restart a finished game so this (persistent) room stays playable for
+    // the next visitor instead of being stuck forever on WIN / DEFEAT. Hold the
+    // result on screen for RESTART_DELAY_TICKS, then reset to a fresh siege —
+    // keeping whoever is connected, respawned at full health.
+    if (s.phase === 'won' || s.phase === 'lost') {
+      const w = s as State & { _restartAt?: number };
+      if (w._restartAt === undefined) {
+        w._restartAt = s.tick + RESTART_DELAY_TICKS;
+      } else if (s.tick >= w._restartAt) {
+        resetWorld(s);
+      }
+      return;
+    }
+
     if (s.phase !== 'playing') return;
 
     stepWorld(s, DT, STEP_OPTS, makeRand(s.tick));

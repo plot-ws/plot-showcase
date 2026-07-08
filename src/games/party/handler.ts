@@ -39,9 +39,17 @@ const initialState: State = {
   players: {},
 };
 
-/** Whether a player id is the room VIP (first player still present). */
+/** Whether a player id is the room VIP (the host who can start a match): the
+ *  first still-present player by stable id order. Derived from `state.players`
+ *  so it matches the client's own VIP rule exactly (the client gates the
+ *  "Start match" button the same way) — relying on `ctx.firstPlayer` instead
+ *  broke this, since the platform passes an empty player list to the handler,
+ *  leaving `firstPlayer` undefined and nobody ever the VIP. */
 function isVip(id: string, ctx: HandlerContext<State>): boolean {
-  return ctx.firstPlayer?.id === id;
+  const present = Object.keys(ctx.state.players)
+    .filter((pid) => ctx.state.players[pid]?.present)
+    .sort();
+  return present[0] === id;
 }
 
 /** Submit every player's final score to the shared 'party' leaderboard. */
@@ -130,6 +138,16 @@ export default defineRoom<State, Msg>({
   onTick(ctx) {
     const s = ctx.state;
     s.tick += 1;
+
+    // In the lobby, drop players who have left so the roster stays clean — a
+    // persistent room would otherwise accumulate absent "ghost" records across
+    // sessions. During a match, absent players are kept (present:false) so a
+    // reconnect restores their score.
+    if (s.phase === 'lobby') {
+      for (const id of Object.keys(s.players)) {
+        if (!s.players[id]?.present) delete s.players[id];
+      }
+    }
 
     if (s.phase === 'lobby' || s.phase === 'over') return;
 
