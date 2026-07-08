@@ -49,6 +49,22 @@ export function randomPoint(rand: () => number = Math.random): Vec2 {
   };
 }
 
+/**
+ * Radius around the arena centre that players spawn within. The arena is large
+ * enough that fully-random spawns routinely land players off each other's
+ * screen, so blobs joining the same room would never see one another. Spawning
+ * near the centre keeps everyone in the same room in sight from the first frame.
+ */
+export const SPAWN_RADIUS = 220;
+
+/** A spawn point near the arena centre, so players in a room meet on join. */
+export function spawnPoint(rand: () => number = Math.random): Vec2 {
+  return {
+    x: (rand() * 2 - 1) * SPAWN_RADIUS,
+    y: (rand() * 2 - 1) * SPAWN_RADIUS,
+  };
+}
+
 /** Clamp a value into the inclusive range [min, max]. */
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -140,7 +156,7 @@ export function resolveEat(
       if (massA > massB * 1.25 && dist(posA, posB) < radius(massA)) {
         w.mass[a] = massA + massB;
         w.mass[b] = START_MASS;
-        w.positions[b] = randomPoint(rand);
+        w.positions[b] = spawnPoint(rand);
       }
     }
   }

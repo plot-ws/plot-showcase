@@ -1,26 +1,32 @@
 /**
  * Blobs — an agar.io-style .io arena, end to end on Plot.
  *
- * `mount` opens a canvas filling the host, joins the room by code, attaches the
- * authoritative handler for client-side prediction, and runs a render loop that
- * draws the camera-centred world (grid, pellets, blobs) plus an HTML HUD. Local
+ * `mount` opens a canvas filling the host, then hands the netcode to
+ * `plot.play()`: one call joins the room, attaches the authoritative handler
+ * for client-side prediction, interpolates remote blobs, auto-reconnects, and
+ * runs the frame loop. We declare the local (predicted) and remote
+ * (interpolated) paths and draw the camera-centred world in `onFrame`; local
  * movement is predicted from the mouse vector and reconciled by the server.
  */
-import { Plot, type Room } from '@plot/client';
+import { Plot, type FrameView, type Game } from '@plot/client';
 import type { GameModule, PlotConfig } from '../../plot-config';
-import {
-  type BlobWorld,
-  type Vec2,
-  radius,
-} from './logic';
+import { type BlobWorld, type Vec2, radius } from './logic';
+
+/** The only input clients send: a normalized move vector for `dt` seconds. */
+type MoveMsg = { kind: 'move'; dx: number; dy: number; dt: number };
 import { handler } from './handler';
+import { nameFor } from '../../shell/names';
+import { showConnectionLost } from '../../shell/overlays';
 
 const meta = {
   id: 'blobs',
   name: 'Blobs',
   usecase: '.io arena',
-  blurb: 'Eat pellets, dodge bigger blobs, top the leaderboard.',
+  blurb:
+    'Hundreds of moving points in one room. Client prediction, remote interpolation, an authoritative handler, and a live leaderboard.',
   defaultRoom: 'BLOBS1',
+  hue: '--pg-b',
+  artLabel: 'many points · one plane',
 } as const;
 
 /** Deterministic, pleasant HSL colour derived from a player id. */
@@ -31,11 +37,6 @@ function colorFor(id: string): string {
   }
   const hue = ((hash % 360) + 360) % 360;
   return `hsl(${hue} 70% 55%)`;
-}
-
-/** First 4 characters of an id, for an on-blob label. */
-function shortId(id: string): string {
-  return id.slice(0, 4);
 }
 
 /** The "Leaderboard" heading row for the HUD board. */
@@ -57,7 +58,7 @@ function boardRow(rank: number, id: string, mass: number, isYou: boolean): HTMLE
 
   const name = document.createElement('span');
   name.style.color = colorFor(id);
-  name.textContent = `${rank}. ${shortId(id)}${isYou ? ' (you)' : ''}`;
+  name.textContent = `${rank}. ${nameFor(id)}${isYou ? ' (you)' : ''}`;
 
   const score = document.createElement('span');
   score.style.opacity = '0.8';
@@ -169,39 +170,30 @@ function mount(host: HTMLElement, config: PlotConfig, roomCode: string): () => v
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerleave', onPointerLeave);
 
-  // --- Plot wiring -------------------------------------------------------
-  const plot = new Plot({
-    appKey: config.appKey,
-    playerId: config.playerId,
-    apiUrl: config.apiUrl,
-  });
-
   const localId = config.playerId;
   const localPath = `positions.${localId}`;
 
-  let room: Room | null = null;
   let tornDown = false;
-  let rafId = 0;
-  let lastFrameTs = 0;
-  // Latest interpolated map from frame events: resolved leaf path -> value.
-  let interpolated: Record<string, unknown> = {};
+  let teardown: (() => void) | null = null;
+  // Dismiss handle for the connection-lost / reconnecting overlay, or null.
+  let dismissConn: (() => void) | null = null;
+  let lastTs = Date.now();
 
-  function draw(): void {
-    rafId = requestAnimationFrame(draw);
-    if (room === null || ctx === null) return;
+  function draw(view: FrameView<BlobWorld>): void {
+    if (ctx === null) return;
 
-    const now = performance.now();
-    const dtRaw = lastFrameTs === 0 ? 0 : (now - lastFrameTs) / 1000;
-    lastFrameTs = now;
+    const now = Date.now();
+    const dtRaw = (now - lastTs) / 1000;
+    lastTs = now;
     const dt = Math.min(0.1, dtRaw);
 
-    const state = room.currentState as BlobWorld | undefined;
+    const state = view.state;
     const masses: Record<string, number> = state?.mass ?? {};
     const pellets: Vec2[] = state?.pellets ?? [];
 
     // Local blob: prefer the predicted/corrected position, fall back to state.
     const localPos =
-      asVec2(room.correctedState[localPath]) ??
+      asVec2(view.local[localPath]) ??
       asVec2(state?.positions?.[localId]) ??
       { x: 0, y: 0 };
 
@@ -211,7 +203,7 @@ function mount(host: HTMLElement, config: PlotConfig, roomCode: string): () => v
       if (len > 0.0001) {
         const dx = pointer.x / Math.max(len, 1);
         const dy = pointer.y / Math.max(len, 1);
-        room.sendPredicted({ kind: 'move', dx, dy, dt });
+        game?.input({ kind: 'move', dx, dy, dt });
       }
     }
 
@@ -276,13 +268,12 @@ function mount(host: HTMLElement, config: PlotConfig, roomCode: string): () => v
       ctx.font = '600 12px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(shortId(id), pos.x + ox, pos.y + oy);
+      ctx.fillText(nameFor(id), pos.x + ox, pos.y + oy);
     };
 
-    // Remote blobs from the interpolated frame.
-    for (const [path, value] of Object.entries(interpolated)) {
+    // Remote blobs from the interpolated frame (local id already excluded).
+    for (const [path, value] of Object.entries(view.remote)) {
       const id = path.startsWith('positions.') ? path.slice('positions.'.length) : path;
-      if (id === localId) continue;
       const v = asVec2(value);
       if (v !== null) drawBlob(id, v);
     }
@@ -316,43 +307,60 @@ function mount(host: HTMLElement, config: PlotConfig, roomCode: string): () => v
     }
   }
 
-  // --- Async init --------------------------------------------------------
+  // --- Managed netcode ---------------------------------------------------
+  const plot = new Plot({
+    appKey: config.appKey,
+    appId: config.appId,
+    playerId: localId,
+    apiUrl: config.apiUrl,
+  });
+
+  let game: Game<BlobWorld, MoveMsg> | null = null;
+
   void (async () => {
     try {
-      const joined = await plot.join({ mode: 'code', roomCode });
+      const g = await plot.play<BlobWorld, MoveMsg>({
+        room: roomCode,
+        handler,
+        predict: [{ path: 'positions.{me}', type: 'vec2', correctionMs: 120 }],
+        interpolate: [{ path: 'positions.*', type: 'vec2', renderDelay: 100 }],
+        onFrame: draw,
+        // The SDK auto-reconnects with backoff; surface a non-blocking overlay.
+        onDisconnect: ({ willRetry }) => {
+          dismissConn?.();
+          dismissConn = showConnectionLost({
+            hue: meta.hue,
+            reconnecting: willRetry,
+            onBack: () => window.location.reload(),
+            onRetry: willRetry ? undefined : () => window.location.reload(),
+          });
+        },
+        onReconnect: () => {
+          dismissConn?.();
+          dismissConn = null;
+        },
+      });
       if (tornDown) {
-        // Torn down before join resolved: leave immediately and bail.
-        joined.leave();
+        g.leave();
         return;
       }
-      room = joined;
-      room.attachHandler(handler);
-      room.predict({ path: localPath, type: 'vec2', correctionMs: 120 });
-      room.interpolate({ path: 'positions.*', type: 'vec2', renderDelay: 100 });
-      room.on('frame', ({ interpolated: frame }) => {
-        interpolated = frame;
-      });
-      room.startFrameLoop(16);
-      rafId = requestAnimationFrame(draw);
+      game = g;
+      teardown = () => g.leave();
     } catch {
       // Connection failed; leave the canvas in place but stop animating.
-      // (Nothing to tear down beyond the listeners handled below.)
     }
   })();
 
   // --- Teardown ----------------------------------------------------------
   return () => {
     tornDown = true;
-    if (rafId !== 0) cancelAnimationFrame(rafId);
-    rafId = 0;
+    dismissConn?.();
+    dismissConn = null;
     window.removeEventListener('resize', resize);
     canvas.removeEventListener('pointermove', onPointerMove);
     canvas.removeEventListener('pointerleave', onPointerLeave);
-    if (room !== null) {
-      room.stopFrameLoop();
-      room.leave();
-      room = null;
-    }
+    teardown?.();
+    teardown = null;
   };
 }
 

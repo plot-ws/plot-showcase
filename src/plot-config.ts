@@ -11,6 +11,9 @@
 export type PlotConfig = {
   /** Publishable app key, e.g. `pl_pub_live_xxx`, from your Plot dashboard. */
   appKey: string;
+  /** App id, sent as `X-Plot-App` for multi-tenant routing. Each demo is its
+   *  own Plot app, so the key + id are paired per game. */
+  appId?: string;
   /** Override the API origin for local/self-hosted stacks (optional). */
   apiUrl?: string;
   /** A stable per-tab player id. */
@@ -29,6 +32,17 @@ export type GameMeta = {
   blurb: string;
   /** Default room code to join (games are joined by a short shared code). */
   defaultRoom: string;
+  /**
+   * Identity-wheel hue for this game, as a playground CSS custom-property name
+   * (e.g. `--pg-b`). Drives the card accent, hover glow, tag, and Play link.
+   * Defaults to the blue accent when omitted.
+   */
+  hue?: string;
+  /**
+   * Short mono caption shown in the card's art viewport, naming this game's
+   * *shape* of multiplayer (e.g. `many points · one plane`).
+   */
+  artLabel?: string;
 };
 
 /**
@@ -49,6 +63,29 @@ export function getPlotConfig(): PlotConfig {
     apiUrl: env.VITE_PLOT_API_URL as string | undefined,
     playerId: getPlayerId(),
   };
+}
+
+/**
+ * Each demo is its own Plot app (created via the dashboard), with an app id that
+ * matches the game and a publishable key (safe to ship in client code). All
+ * three run authoritatively — one dispatch worker per app — and the appId is
+ * sent as `X-Plot-App` so the server routes to the right tenant.
+ */
+const GAME_APPS: Record<string, { appKey: string; appId: string }> = {
+  blobs: { appKey: 'pl_pub_live_QAyEo-Vh0H3oe85uUiP_B-leg-BWB7Z2KQTlAYCPriE', appId: 'blobs' },
+  party: { appKey: 'pl_pub_live_6iyGpKoJSS3TYk-xziw3MPBEmnBiKcabqP2K-FNDdDA', appId: 'party' },
+  siege: { appKey: 'pl_pub_live_McaY6Kx-TtPe7zjWg-0qnbYYKGSUB8dsN_ClUSkes6A', appId: 'siege' },
+};
+
+/**
+ * Connection config for a specific game: its own app key + id. Falls back to
+ * Blobs for any unknown game id. The appId is sent as X-Plot-App so the server
+ * routes to the right tenant.
+ */
+export function gameConfig(gameId: string): PlotConfig {
+  const base = getPlotConfig();
+  const app = GAME_APPS[gameId] ?? GAME_APPS.blobs!;
+  return { ...base, appKey: app.appKey, appId: app.appId };
 }
 
 /** A stable random player id, persisted for the browser session. */

@@ -5,8 +5,13 @@
  * and defends a shared base. The client only predicts its own movement and
  * interpolates everyone else's positions; the rest of the world is read
  * straight from the authoritative snapshot.
+ *
+ * Netcode is managed by `plot.play()` — one call wires prediction (the local
+ * player), interpolation (other players + enemies), reconnection, and the frame
+ * loop. We only declare paths and draw in `onFrame`; `game.room` is the escape
+ * hatch we use for the `gameover` broadcast.
  */
-import { Plot, type Room } from '@plot/client';
+import { Plot, type FrameView } from '@plot/client';
 import type { GameModule, PlotConfig } from '../../plot-config';
 import { ARENA, BASE_HIT_RADIUS, PLAYER_FIRE_RANGE, dist, type Vec2 } from './logic';
 import handler from './handler';
@@ -15,13 +20,8 @@ import type { State } from './handler';
 /** Visual half-extent the world is drawn into (logical arena maps to this). */
 const VIEW = ARENA;
 
-/** Read a vec2 from an interpolated frame map, falling back to a snapshot. */
-function readVec2(
-  interp: Record<string, unknown> | undefined,
-  path: string,
-  fallback: Vec2 | undefined,
-): Vec2 | undefined {
-  const v = interp?.[path];
+/** Coerce an interpolated/corrected leaf to a Vec2, falling back to a snapshot. */
+function asVec2(v: unknown, fallback: Vec2 | undefined): Vec2 | undefined {
   if (v !== undefined && v !== null && typeof v === 'object') {
     const o = v as { x?: unknown; y?: unknown };
     if (typeof o.x === 'number' && typeof o.y === 'number') return { x: o.x, y: o.y };
@@ -34,8 +34,11 @@ const mod: GameModule = {
     id: 'siege',
     name: 'Siege',
     usecase: 'Co-op survival',
-    blurb: 'Hold the base together against escalating server-driven hordes.',
+    blurb:
+      '2–8 players versus the game. The server owns wave spawning, enemy pathing, and damage — the textbook case for authoritative netcode.',
     defaultRoom: 'SIEGE1',
+    hue: '--pg-r',
+    artLabel: 'co-op vs. the server',
   },
 
   mount(host: HTMLElement, config: PlotConfig, roomCode: string): () => void {
@@ -61,6 +64,7 @@ const mod: GameModule = {
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(host);
+    if (ctx !== null) drawCenteredText(ctx, 'Connecting…', '#9aa7b8', 20, 0, cssW, cssH);
 
     // --- Input ---------------------------------------------------------------
     const keys = new Set<string>();
@@ -77,40 +81,53 @@ const mod: GameModule = {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
-    // --- Async connection ----------------------------------------------------
-    let room: Room | null = null;
-    let rafId = 0;
+    // --- Connection + managed netcode ---------------------------------------
     let disposed = false;
-    let lastMove = 0;
+    let teardown: (() => void) | null = null;
     let gameover: { phase: 'won' | 'lost'; score: number } | null = null;
-    /** Latest interpolated leaf-path → value map from the frame loop. */
-    let frame: Record<string, unknown> = {};
-
+    let lastMove = Date.now();
     const playerId = config.playerId;
 
-    const start = async (): Promise<void> => {
+    void (async () => {
       const plot = new Plot({
         appKey: config.appKey,
+        appId: config.appId,
         playerId,
         apiUrl: config.apiUrl,
       });
-      const r = await plot.join({ mode: 'code', roomCode });
-      if (disposed) {
-        r.leave();
-        return;
-      }
-      room = r;
 
-      r.attachHandler(handler);
-      r.predict({ path: `players.${playerId}.pos`, type: 'vec2', correctionMs: 120 });
-      r.interpolate({ path: 'players.*.pos', type: 'vec2', renderDelay: 100 });
-      r.interpolate({ path: 'enemies.*.pos', type: 'vec2', renderDelay: 100 });
-
-      r.on('frame', ({ interpolated }) => {
-        frame = interpolated;
+      const game = await plot.play<State, { kind: 'move'; dx: number; dy: number; dt: number }>({
+        room: roomCode,
+        handler,
+        predict: [{ path: 'players.{me}.pos', type: 'vec2', correctionMs: 120 }],
+        interpolate: [
+          { path: 'players.*.pos', type: 'vec2', renderDelay: 100 },
+          { path: 'enemies.*.pos', type: 'vec2', renderDelay: 100 },
+        ],
+        onFrame: (view) => {
+          // Sample WASD → movement intent and send it predicted.
+          const now = Date.now();
+          const dt = Math.min(0.05, (now - lastMove) / 1000);
+          lastMove = now;
+          let dx = 0;
+          let dy = 0;
+          if (keys.has('a')) dx -= 1;
+          if (keys.has('d')) dx += 1;
+          if (keys.has('w')) dy -= 1;
+          if (keys.has('s')) dy += 1;
+          if ((dx !== 0 || dy !== 0) && view.state?.phase === 'playing') {
+            game.input({ kind: 'move', dx, dy, dt });
+          }
+          if (ctx !== null) draw(ctx, view, now);
+        },
       });
 
-      r.on('message', ({ data }) => {
+      if (disposed) {
+        game.leave();
+        return;
+      }
+      // The server broadcasts the end state; read it via the escape hatch.
+      game.room.on('message', ({ data }) => {
         const d = data as { kind?: unknown; phase?: unknown; score?: unknown };
         if (
           d.kind === 'gameover' &&
@@ -120,45 +137,17 @@ const mod: GameModule = {
           gameover = { phase: d.phase, score: d.score };
         }
       });
+      teardown = () => game.leave();
+    })();
 
-      r.startFrameLoop(16);
-      lastMove = performance.now();
-      loop();
-    };
-
-    // --- Render loop ---------------------------------------------------------
-    const loop = (): void => {
-      rafId = requestAnimationFrame(loop);
-      const r = room;
-      if (r === null || ctx === null) return;
-
-      const now = performance.now();
-
-      // Sample WASD → movement intent, send predicted to the server.
-      let dx = 0;
-      let dy = 0;
-      if (keys.has('a')) dx -= 1;
-      if (keys.has('d')) dx += 1;
-      if (keys.has('w')) dy -= 1;
-      if (keys.has('s')) dy += 1;
-      const dt = Math.min(0.05, (now - lastMove) / 1000);
-      lastMove = now;
-      const state = r.currentState as State | undefined;
-      if ((dx !== 0 || dy !== 0) && state !== undefined && state.phase === 'playing') {
-        r.predict({ path: `players.${playerId}.pos`, type: 'vec2', correctionMs: 120 });
-        r.sendPredicted({ kind: 'move', dx, dy, dt });
-      }
-
-      draw(ctx, r, now);
-    };
-
-    const draw = (g: CanvasRenderingContext2D, r: Room, now: number): void => {
-      const state = r.currentState as State | undefined;
+    // --- Render --------------------------------------------------------------
+    const draw = (g: CanvasRenderingContext2D, view: FrameView<State>, now: number): void => {
+      const state = view.state;
       g.clearRect(0, 0, cssW, cssH);
       g.fillStyle = '#0b0f17';
       g.fillRect(0, 0, cssW, cssH);
-      if (state === undefined) {
-        drawCenteredText(g, 'Connecting…', '#9aa7b8', 20);
+      if (state === undefined || state === null) {
+        drawCenteredText(g, 'Connecting…', '#9aa7b8', 20, 0, cssW, cssH);
         return;
       }
 
@@ -176,9 +165,6 @@ const mod: GameModule = {
       g.lineWidth = 2;
       g.strokeRect(sx(-VIEW), sy(-VIEW), VIEW * 2 * scale, VIEW * 2 * scale);
 
-      // Interpolated maps are keyed by resolved leaf path (from the frame event).
-      const interpAll: Record<string, unknown> = frame;
-
       // --- Base ---------------------------------------------------------------
       const baseR = (BASE_HIT_RADIUS * 0.55 + (state.baseHp / 100) * baseHpRadius()) * scale;
       g.beginPath();
@@ -189,12 +175,12 @@ const mod: GameModule = {
       g.strokeStyle = '#93c5fd';
       g.stroke();
 
-      // --- Enemies ------------------------------------------------------------
+      // --- Enemies (interpolated) --------------------------------------------
       g.lineWidth = 2;
       for (const id in state.enemies) {
         const e = state.enemies[id];
         if (e === undefined) continue;
-        const pos = readVec2(interpAll, `enemies.${id}.pos`, e.pos);
+        const pos = asVec2(view.remote[`enemies.${id}.pos`], e.pos);
         if (pos === undefined) continue;
         const rad = Math.max(4, (6 + e.hp * 0.18) * scale);
         g.beginPath();
@@ -209,13 +195,11 @@ const mod: GameModule = {
       for (const pid in state.players) {
         const pl = state.players[pid];
         if (pl === undefined) continue;
-        let pos: Vec2 | undefined;
-        if (pid === playerId) {
-          const corrected = r.correctedState[`players.${pid}.pos`] as Vec2 | undefined;
-          pos = readVec2(undefined, '', corrected ?? pl.pos);
-        } else {
-          pos = readVec2(interpAll, `players.${pid}.pos`, pl.pos);
-        }
+        // Local player is predicted+corrected; remotes are interpolated.
+        const pos =
+          pid === playerId
+            ? asVec2(view.local[`players.${pid}.pos`], pl.pos)
+            : asVec2(view.remote[`players.${pid}.pos`], pl.pos);
         if (pos === undefined) continue;
 
         // Fire line toward the nearest in-range enemy (visual only).
@@ -223,7 +207,7 @@ const mod: GameModule = {
         if (targetId !== null) {
           const e = state.enemies[targetId];
           if (e !== undefined) {
-            const epos = readVec2(interpAll, `enemies.${targetId}.pos`, e.pos);
+            const epos = asVec2(view.remote[`enemies.${targetId}.pos`], e.pos);
             if (epos !== undefined) {
               g.beginPath();
               g.moveTo(sx(pos.x), sy(pos.y));
@@ -274,11 +258,7 @@ const mod: GameModule = {
       g.fillText(`Base ${Math.max(0, Math.round(state.baseHp))}`, bx + barW + 8, by - 1);
     };
 
-    const drawOverlay = (
-      g: CanvasRenderingContext2D,
-      state: State,
-      now: number,
-    ): void => {
+    const drawOverlay = (g: CanvasRenderingContext2D, state: State, now: number): void => {
       const phase = gameover?.phase ?? (state.phase !== 'playing' ? state.phase : null);
       if (phase === null) return;
       g.fillStyle = 'rgba(2, 6, 12, 0.72)';
@@ -286,46 +266,43 @@ const mod: GameModule = {
       const pulse = 0.6 + 0.4 * Math.sin(now / 300);
       if (phase === 'won') {
         g.fillStyle = `rgba(34, 197, 94, ${pulse})`;
-        drawCenteredText(g, 'VICTORY — base held', '#bbf7d0', 28, -14);
+        drawCenteredText(g, 'VICTORY — base held', '#bbf7d0', 28, -14, cssW, cssH);
       } else {
         g.fillStyle = `rgba(239, 68, 68, ${pulse})`;
-        drawCenteredText(g, 'DEFEAT — base destroyed', '#fecaca', 28, -14);
+        drawCenteredText(g, 'DEFEAT — base destroyed', '#fecaca', 28, -14, cssW, cssH);
       }
-      drawCenteredText(g, `Final score ${gameover?.score ?? state.score}`, '#e5e7eb', 18, 22);
+      drawCenteredText(g, `Final score ${gameover?.score ?? state.score}`, '#e5e7eb', 18, 22, cssW, cssH);
     };
-
-    const drawCenteredText = (
-      g: CanvasRenderingContext2D,
-      text: string,
-      color: string,
-      px: number,
-      dy = 0,
-    ): void => {
-      g.font = `${px}px system-ui, sans-serif`;
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillStyle = color;
-      g.fillText(text, cssW / 2, cssH / 2 + dy);
-    };
-
-    void start();
 
     // --- Teardown ------------------------------------------------------------
     return () => {
       disposed = true;
-      if (rafId !== 0) cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       ro.disconnect();
-      if (room !== null) {
-        room.stopFrameLoop();
-        room.leave();
-        room = null;
-      }
+      teardown?.();
+      teardown = null;
       if (canvas.parentNode === host) host.removeChild(canvas);
     };
   },
 };
+
+/** Draw centered text into a canvas. */
+function drawCenteredText(
+  g: CanvasRenderingContext2D,
+  text: string,
+  color: string,
+  px: number,
+  dy: number,
+  cssW: number,
+  cssH: number,
+): void {
+  g.font = `${px}px system-ui, sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = color;
+  g.fillText(text, cssW / 2, cssH / 2 + dy);
+}
 
 /** Logical radius the base grows by at full HP (purely cosmetic). */
 function baseHpRadius(): number {

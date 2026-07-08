@@ -5,31 +5,55 @@ var __export = (target, all) => {
 };
 
 // src/transport.ts
-function openTransport(wsUrl, roomCode, token) {
+var MAX_RETRIES = 10;
+function computeBackoffDelay(attempt) {
+  return Math.min(3e4, 250 * Math.pow(2, attempt));
+}
+var KEEPALIVE_MSG = "ping";
+var KEEPALIVE_INTERVAL_MS = 2e4;
+function openTransport(wsUrl, roomCode, token, resumeToken) {
   const u = new URL(wsUrl);
   u.searchParams.set("roomCode", roomCode);
   u.searchParams.set("token", token);
+  if (resumeToken) u.searchParams.set("resume", resumeToken);
   const ws = new WebSocket(u.toString());
   const messageHandlers = [];
   const closeHandlers = [];
+  let keepalive = null;
+  const stopKeepalive = () => {
+    if (keepalive !== null) {
+      clearInterval(keepalive);
+      keepalive = null;
+    }
+  };
   ws.addEventListener("message", (e) => {
+    const data = e.data;
+    if (data === "pong") return;
     try {
-      const env = JSON.parse(e.data);
+      const env = JSON.parse(data);
       for (const h of messageHandlers) h(env);
     } catch {
     }
   });
-  ws.addEventListener("close", () => {
-    for (const h of closeHandlers) h();
+  ws.addEventListener("close", (e) => {
+    stopKeepalive();
+    const clean = e.code === 1e3;
+    for (const h of closeHandlers) h({ clean });
   });
   return new Promise((resolve, reject) => {
-    ws.addEventListener(
-      "open",
-      () => resolve({
+    ws.addEventListener("open", () => {
+      keepalive = setInterval(() => {
+        try {
+          ws.send(KEEPALIVE_MSG);
+        } catch {
+        }
+      }, KEEPALIVE_INTERVAL_MS);
+      resolve({
         send(env) {
           ws.send(JSON.stringify(env));
         },
         close() {
+          stopKeepalive();
           ws.close(1e3, "client closed");
         },
         onMessage(h) {
@@ -38,8 +62,8 @@ function openTransport(wsUrl, roomCode, token) {
         onClose(h) {
           closeHandlers.push(h);
         }
-      })
-    );
+      });
+    });
     ws.addEventListener("error", () => reject(new Error("websocket error")));
   });
 }
@@ -1284,10 +1308,11 @@ function applyOffset(type, base, offset) {
   }
 }
 var Room = class {
-  constructor(_playerId, transport) {
+  constructor(_playerId, transport, reconnectFn = null) {
     this._playerId = _playerId;
     this.transport = transport;
-    this.transport.onMessage((env) => this.dispatch(env));
+    this.reconnectFn = reconnectFn;
+    this.wireTransport();
     this._onSnapshot((ts, state) => {
       this.clock.observe({ clientNow: Date.now(), serverTs: ts });
       this.buffer.push(ts, state);
@@ -1313,8 +1338,16 @@ var Room = class {
     join: [],
     leave: [],
     frame: [],
-    predicted: []
+    predicted: [],
+    disconnect: [],
+    reconnect: []
   };
+  /** Latest server-issued resume token (refreshed each (re)connect); presented
+   *  on reconnect to resume the same slot within the grace window. */
+  resumeToken = null;
+  /** Set when the app calls leave(): suppresses reconnect on the ensuing close. */
+  intentionalLeave = false;
+  reconnecting = false;
   currentState = void 0;
   snapshotSink = null;
   buffer = new SnapshotBuffer(500);
@@ -1336,6 +1369,47 @@ var Room = class {
   _onSnapshot(sink) {
     this.snapshotSink = sink;
   }
+  /** (Re)bind message + close handlers to the current transport. Called on
+   *  construction and after each successful reconnect (the transport is swapped). */
+  wireTransport() {
+    this.transport.onMessage((env) => this.dispatch(env));
+    this.transport.onClose((info) => this.handleClose(info));
+  }
+  /** An abnormal drop triggers a backoff reconnect; an intentional/clean close
+   *  (leave()) stays closed. */
+  handleClose(info) {
+    if (this.intentionalLeave || info.clean || this.reconnecting) return;
+    void this.reconnectLoop();
+  }
+  /**
+   * Reconnect with exponential backoff + jitter (anti-thundering-herd on a
+   * server restart). Re-establishes the transport for the same room, presenting
+   * the latest resume token so the server can restore the slot within its grace
+   * window. The server re-sends a snapshot on attach, which resyncs prediction.
+   */
+  async reconnectLoop() {
+    if (this.reconnectFn === null) return;
+    this.reconnecting = true;
+    for (const h of this.listeners.disconnect) h({ willRetry: true });
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      const wait = computeBackoffDelay(attempt) * (0.5 + Math.random() * 0.5);
+      await new Promise((r) => setTimeout(r, wait));
+      if (this.intentionalLeave) {
+        this.reconnecting = false;
+        return;
+      }
+      try {
+        this.transport = await this.reconnectFn(this.resumeToken);
+        this.wireTransport();
+        this.reconnecting = false;
+        for (const h of this.listeners.reconnect) h();
+        return;
+      } catch {
+      }
+    }
+    this.reconnecting = false;
+    for (const h of this.listeners.disconnect) h({ willRetry: false });
+  }
   on(type, handler) {
     this.listeners[type].push(handler);
   }
@@ -1349,6 +1423,7 @@ var Room = class {
     this.transport.send(env);
   }
   leave() {
+    this.intentionalLeave = true;
     this.transport.close();
   }
   attachHandler(room) {
@@ -1523,8 +1598,12 @@ var Room = class {
         this.snapshotSink?.(env.ts, this.currentState);
         break;
       }
-      case "error":
       case "reconnect-token":
+        if (typeof env.token === "string") {
+          this.resumeToken = env.token;
+        }
+        break;
+      case "error":
         break;
     }
   }
@@ -1607,6 +1686,75 @@ var SaveClient = class {
   }
 };
 
+// src/play.ts
+function resolvePath2(path, me) {
+  return path.replaceAll("{me}", me);
+}
+function isLocalLeaf(path, me) {
+  return path.split(".").includes(me);
+}
+function createManagedGame(room, playerId, opts) {
+  room.attachHandler(opts.handler);
+  const localPaths = [];
+  for (const d of opts.predict ?? []) {
+    const path = resolvePath2(d.path, playerId);
+    localPaths.push(path);
+    room.predict({ path, type: d.type, correctionMs: d.correctionMs ?? opts.correctionMs ?? 100 });
+  }
+  for (const d of opts.interpolate ?? []) {
+    const path = resolvePath2(d.path, playerId);
+    room.interpolate({ path, type: d.type, renderDelay: d.renderDelay ?? opts.renderDelayMs ?? 100 });
+  }
+  room.setAdaptiveSmoothing({ enabled: opts.adaptiveSmoothing ?? true });
+  let players = [playerId];
+  room.on("join", (e) => {
+    players = e.players;
+    opts.onPlayerJoin?.(e.playerId);
+  });
+  room.on("leave", (e) => {
+    players = e.players;
+    opts.onPlayerLeave?.(e.playerId);
+  });
+  if (opts.onDisconnect) room.on("disconnect", opts.onDisconnect);
+  if (opts.onReconnect) room.on("reconnect", opts.onReconnect);
+  const onFrame = opts.onFrame;
+  if (onFrame) {
+    room.on("frame", ({ interpolated, ts }) => {
+      const local = {};
+      for (const p of localPaths) local[p] = room.correctedState[p];
+      const remote = {};
+      for (const [k, v] of Object.entries(interpolated)) {
+        if (localPaths.includes(k) || isLocalLeaf(k, playerId)) continue;
+        remote[k] = v;
+      }
+      onFrame({
+        state: room.currentState,
+        ts,
+        me: playerId,
+        local,
+        remote,
+        players: [...players]
+      });
+    });
+  }
+  const game = {
+    input: (data, o) => room.sendPredicted(data, o),
+    send: (data, o) => room.send(data, o),
+    get state() {
+      return room.currentState;
+    },
+    me: playerId,
+    room,
+    leave: () => {
+      room.stopFrameLoop();
+      room.leave();
+    }
+  };
+  opts.onConnected?.(game);
+  room.startFrameLoop(opts.frameMs ?? 16);
+  return game;
+}
+
 // src/plot.ts
 var DEFAULT_API_URL = "https://api.plot.ws";
 var Plot = class {
@@ -1622,6 +1770,13 @@ var Plot = class {
     if (!this.currentToken) throw new Error("not connected \u2014 call connect() or join() first");
     return this.currentToken;
   }
+  /** Headers for /v1/connect: JSON + the multi-tenant X-Plot-App routing header
+   *  when an appId is configured. */
+  connectHeaders() {
+    const h = { "content-type": "application/json" };
+    if (this.options.appId) h["X-Plot-App"] = this.options.appId;
+    return h;
+  }
   wirePersistence(apiUrl) {
     const tg = () => this.getToken();
     this.profile = new ProfileClient(apiUrl, tg);
@@ -1632,7 +1787,7 @@ var Plot = class {
     const apiUrl = this.options.apiUrl ?? DEFAULT_API_URL;
     const res = await fetch(`${apiUrl}/v1/connect`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: this.connectHeaders(),
       body: JSON.stringify({ appKey: this.options.appKey, playerId: this.options.playerId })
     });
     if (!res.ok) throw new Error(`connect failed: ${res.status}`);
@@ -1648,7 +1803,7 @@ var Plot = class {
     };
     const cres = await fetch(`${apiUrl}/v1/connect`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: this.connectHeaders(),
       body: JSON.stringify(body)
     });
     if (!cres.ok) throw new Error(`connect failed: ${cres.status}`);
@@ -1666,8 +1821,37 @@ var Plot = class {
       roomCode = mm.roomCode;
     }
     if (!roomCode) throw new Error("roomCode required for code mode or matchmake failure");
-    const transport = await openTransport(wsUrl, roomCode, token);
-    return new Room(this.options.playerId, transport);
+    const code = roomCode;
+    const reconnect = async (resumeToken) => {
+      const rr = await fetch(`${apiUrl}/v1/connect`, {
+        method: "POST",
+        headers: this.connectHeaders(),
+        body: JSON.stringify(body)
+      });
+      if (!rr.ok) throw new Error(`reconnect failed: ${rr.status}`);
+      const conn = await rr.json();
+      this.currentToken = conn.token;
+      return openTransport(conn.wsUrl, code, conn.token, resumeToken ?? void 0);
+    };
+    const transport = await openTransport(wsUrl, code, token);
+    return new Room(this.options.playerId, transport, reconnect);
+  }
+  /**
+   * Managed entry point: join a room and wire prediction, interpolation,
+   * reconnection, and the frame loop with best-practice defaults — so a game
+   * only declares its local/remote state paths and an `onFrame` renderer. See
+   * {@link PlayOptions}. Returns a {@link Game} handle (`input`, `send`,
+   * `state`, `leave`, and `room` as the low-level escape hatch).
+   */
+  async play(opts) {
+    const room = await this.join({
+      mode: opts.mode,
+      roomCode: opts.room,
+      maxPlayers: opts.maxPlayers,
+      attrs: opts.attrs,
+      rank: opts.rank
+    });
+    return createManagedGame(room, this.options.playerId, opts);
   }
 };
 export {

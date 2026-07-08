@@ -13,6 +13,7 @@
 import './party.css';
 import { Plot, type Room } from '@plot/client';
 import type { GameModule, PlotConfig } from '../../plot-config';
+import { nameFor } from '../../shell/names';
 import {
   TICKS_PER_SECOND,
   type Mode,
@@ -24,9 +25,12 @@ const game: GameModule = {
   meta: {
     id: 'party',
     name: 'Caption Clash',
-    usecase: 'Party + Turn-based',
-    blurb: 'A join-by-code lobby with two round modes: simultaneous caption battles and a take-turns word relay.',
+    usecase: 'Party + turn-based',
+    blurb:
+      'One lobby engine, two modes — a simultaneous caption battle and a take-turns word relay. Room codes, presence, shared scoreboard.',
     defaultRoom: 'PARTY1',
+    hue: '--pg-m',
+    artLabel: 'lobby · presence ring',
   },
   mount(host, config, roomCode) {
     return mountParty(host, config, roomCode);
@@ -55,10 +59,8 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
   host.appendChild(root);
 
   // Local UI drafts (preserved across re-renders).
-  let nameDraft = '';
   let captionDraft = '';
   let pickedMode: Mode = 'party';
-  let sentName = false;
 
   let room: Room | null = null;
   let disposed = false;
@@ -111,27 +113,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
     hint.textContent = 'Share this code — anyone who joins it lands in this room.';
     c.append(code, hint);
 
-    // Nickname row.
-    const row = document.createElement('div');
-    row.className = 'party-row';
-    const input = document.createElement('input');
-    input.className = 'party-input';
-    input.placeholder = 'Your nickname';
-    input.value = nameDraft;
-    input.maxLength = 24;
-    input.dataset.keep = 'name';
-    input.addEventListener('input', () => { nameDraft = input.value; });
-    const setBtn = button(sentName ? 'Update name' : 'Set name', 'ghost');
-    setBtn.addEventListener('click', () => {
-      const name = nameDraft.trim();
-      if (name.length === 0) return;
-      send({ kind: 'setName', name });
-      sentName = true;
-      setBtn.textContent = 'Update name';
-    });
-    row.append(input, setBtn);
-    c.append(row);
-
+    // Names are auto-generated per player id (no nickname prompt) — see nameFor.
     c.append(renderPlayers(s));
 
     if (isVip(s)) {
@@ -162,7 +144,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
     const list = document.createElement('div');
     list.className = 'party-list';
     const vipId = Object.keys(s.players).filter((id) => s.players[id]?.present).sort()[0];
-    for (const { id, name, score, present } of ranking(s.players)) {
+    for (const { id, score, present } of ranking(s.players)) {
       const row = document.createElement('div');
       row.className = 'party-player';
       if (id === me) row.classList.add('me');
@@ -171,7 +153,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
       dot.className = 'party-dot';
       const nameEl = document.createElement('span');
       nameEl.className = 'party-name';
-      nameEl.textContent = name + (id === me ? ' (you)' : '');
+      nameEl.textContent = nameFor(id) + (id === me ? ' (you)' : '');
       const left = document.createElement('div');
       left.className = 'party-row';
       left.append(dot, nameEl);
@@ -290,7 +272,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
 
     const turn = document.createElement('div');
     turn.className = 'party-turn';
-    const who = activeId ? (s.players[activeId]?.name ?? 'someone') : 'someone';
+    const who = activeId ? nameFor(activeId) : 'someone';
     if (myTurn) {
       turn.textContent = 'Your turn — add a letter (4+ letters scores).';
     } else {
@@ -334,7 +316,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
       const crown = document.createElement('span');
       crown.className = 'crown';
       crown.textContent = '👑 ';
-      banner.append(crown, document.createTextNode(`${winner?.name ?? 'Nobody'} wins!`));
+      banner.append(crown, document.createTextNode(`${winner ? nameFor(winner.id) : 'Nobody'} wins!`));
       c.append(banner);
     } else {
       const h = document.createElement('div');
@@ -355,7 +337,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
       rank.textContent = `#${i + 1}`;
       const name = document.createElement('span');
       name.className = 'party-name';
-      name.textContent = p.name + (p.id === me ? ' (you)' : '');
+      name.textContent = nameFor(p.id) + (p.id === me ? ' (you)' : '');
       const sc = document.createElement('span');
       sc.className = 'party-score';
       sc.textContent = String(p.score);
@@ -381,7 +363,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
     if (!s) return { sig: 'connecting', el: renderConnecting() };
     switch (s.phase) {
       case 'lobby':
-        return { sig: `lobby|${Object.keys(s.players).length}|${isVip(s)}|${pickedMode}|${sentName}`, el: renderLobby(s) };
+        return { sig: `lobby|${Object.keys(s.players).length}|${isVip(s)}|${pickedMode}`, el: renderLobby(s) };
       case 'play':
         if (s.mode === 'turnbased') {
           return { sig: `tb|${s.round}|${s.activeIdx}|${(s.word ?? '').length}`, el: renderTurnbased(s) };
@@ -440,7 +422,7 @@ function mountParty(host: HTMLElement, config: PlotConfig, roomCode: string): ()
   // ---- Connect --------------------------------------------------------
 
   void (async () => {
-    const plot = new Plot({ appKey: config.appKey, playerId: config.playerId, apiUrl: config.apiUrl });
+    const plot = new Plot({ appKey: config.appKey, appId: config.appId, playerId: config.playerId, apiUrl: config.apiUrl });
     const joined = await plot.join({ mode: 'code', roomCode });
     if (disposed) {
       joined.leave();

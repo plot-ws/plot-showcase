@@ -1,9 +1,9 @@
-import { CorrectionType } from './handler-client';
-export { CorrectionType } from './handler-client';
-import { RoomDefinition } from './handler';
-import { ClientEnvelope, ServerEnvelope, Channel, Profile, LeaderboardEntry, MatchMode } from './protocol';
-export * from './protocol';
-export { CHANNELS, DEFAULT_CHANNEL, isChannel } from './protocol';
+import { CorrectionType } from '@plot/handler-client';
+export { CorrectionType } from '@plot/handler-client';
+import { RoomDefinition } from '@plot/handler';
+import { ClientEnvelope, ServerEnvelope, Channel, Profile, LeaderboardEntry, MatchMode } from '@plot/protocol';
+export * from '@plot/protocol';
+export { CHANNELS, DEFAULT_CHANNEL, isChannel } from '@plot/protocol';
 
 type Snapshot = {
     ts: number;
@@ -54,7 +54,12 @@ interface Transport {
     send(env: ClientEnvelope): void;
     close(): void;
     onMessage(handler: (env: ServerEnvelope) => void): void;
-    onClose(handler: () => void): void;
+    /** Fires once when the socket closes. `clean` is true only for an intentional
+     *  local close (code 1000) — an abnormal drop (1006, server 1011, …) is the
+     *  Room's cue to reconnect. */
+    onClose(handler: (info: {
+        clean: boolean;
+    }) => void): void;
 }
 
 type RoomMessageEvent = {
@@ -85,6 +90,13 @@ interface RoomEvents {
     leave: (e: PresenceEvent) => void;
     frame: (e: FrameEvent) => void;
     predicted: (e: PredictedEvent) => void;
+    /** The socket dropped abnormally. `willRetry` is true while the Room is
+     *  reconnecting with backoff, false once it has exhausted MAX_RETRIES. */
+    disconnect: (e: {
+        willRetry: boolean;
+    }) => void;
+    /** A reconnect succeeded; the server will re-send a snapshot to resync. */
+    reconnect: () => void;
 }
 interface SendOptions {
     channel?: Channel;
@@ -93,7 +105,16 @@ interface SendOptions {
 declare class Room {
     private _playerId;
     private transport;
+    /** Re-establishes a transport for the same room (fresh token, optional
+     *  resume token). Null when the Room was created without reconnect support. */
+    private reconnectFn;
     private listeners;
+    /** Latest server-issued resume token (refreshed each (re)connect); presented
+     *  on reconnect to resume the same slot within the grace window. */
+    private resumeToken;
+    /** Set when the app calls leave(): suppresses reconnect on the ensuing close. */
+    private intentionalLeave;
+    private reconnecting;
     currentState: unknown;
     private snapshotSink;
     private buffer;
@@ -107,9 +128,25 @@ declare class Room {
     private lastDrift;
     private predictedTracks;
     correctedState: Record<string, unknown>;
-    constructor(_playerId: string, transport: Transport);
+    constructor(_playerId: string, transport: Transport, 
+    /** Re-establishes a transport for the same room (fresh token, optional
+     *  resume token). Null when the Room was created without reconnect support. */
+    reconnectFn?: ((resumeToken: string | null) => Promise<Transport>) | null);
     /** Internal: register a sink that receives every applied (ts, state). */
     _onSnapshot(sink: (ts: number, state: unknown) => void): void;
+    /** (Re)bind message + close handlers to the current transport. Called on
+     *  construction and after each successful reconnect (the transport is swapped). */
+    private wireTransport;
+    /** An abnormal drop triggers a backoff reconnect; an intentional/clean close
+     *  (leave()) stays closed. */
+    private handleClose;
+    /**
+     * Reconnect with exponential backoff + jitter (anti-thundering-herd on a
+     * server restart). Re-establishes the transport for the same room, presenting
+     * the latest resume token so the server can restore the slot within its grace
+     * window. The server re-sends a snapshot on attach, which resyncs prediction.
+     */
+    private reconnectLoop;
     on<K extends keyof RoomEvents>(type: K, handler: RoomEvents[K]): void;
     send(data: unknown, opts?: SendOptions): void;
     leave(): void;
@@ -185,10 +222,95 @@ declare class SaveClient {
     get<T = unknown>(slot: string): Promise<T | null>;
 }
 
+/**
+ * Managed netcode layer.
+ *
+ * `Plot.play()` collapses the ~10 manual calls needed for good client netcode
+ * (join → attachHandler → predict → interpolate → frame loop → reconnection →
+ * sendPredicted → render → cleanup) into one declarative call with best-practice
+ * defaults on by default. A developer declares which state paths are *local*
+ * (predicted + corrected) and which are *remote* (snapshot-interpolated), and
+ * supplies an `onFrame` renderer; everything else is wired automatically.
+ *
+ * This is purely additive — it is built on the public {@link Room} API, and
+ * `Game.room` exposes that Room as an escape hatch.
+ */
+/** One predicted/interpolated state path. `{me}` resolves to the local player
+ *  id; `*` matches all ids at that level (e.g. `players.{me}`, `players.*`). */
+interface PathDecl {
+    path: string;
+    type: InterpType;
+    /** Local paths only: error-correction window (ms). Default 100. */
+    correctionMs?: number;
+    /** Remote paths only: snapshot render delay (ms). Default 100. */
+    renderDelay?: number;
+}
+/** Resolved per-frame view handed to `onFrame`, assembled from the Room. */
+interface FrameView<S> {
+    /** Authoritative server state (latest applied snapshot). */
+    state: S;
+    /** Server timestamp this frame renders at. */
+    ts: number;
+    /** Local player id (the value `{me}` resolves to). */
+    me: string;
+    /** Corrected (predicted + reconciled) local values, keyed by resolved path. */
+    local: Record<string, unknown>;
+    /** Interpolated remote values, keyed by resolved leaf path; the local id is excluded. */
+    remote: Record<string, unknown>;
+    /** Current presence roster (player ids). */
+    players: string[];
+}
+interface PlayOptions<S, M, I = M> {
+    /** Room code to join (implies `mode: 'code'` when `mode` is unset). */
+    room?: string;
+    mode?: MatchMode;
+    maxPlayers?: number;
+    attrs?: Record<string, string | number>;
+    rank?: number;
+    handler: RoomDefinition<S, M>;
+    /** Local paths — predicted on input and reconciled to the server. */
+    predict?: PathDecl[];
+    /** Remote paths — snapshot-interpolated for smooth rendering. */
+    interpolate?: PathDecl[];
+    onFrame?: (view: FrameView<S>) => void;
+    /** Frame-loop interval in ms. Default 16 (~60fps). */
+    frameMs?: number;
+    correctionMs?: number;
+    renderDelayMs?: number;
+    /** Grow interpolation delay with measured jitter. Default true. */
+    adaptiveSmoothing?: boolean;
+    onConnected?: (game: Game<S, I>) => void;
+    onDisconnect?: (e: {
+        willRetry: boolean;
+    }) => void;
+    onReconnect?: () => void;
+    onPlayerJoin?: (playerId: string) => void;
+    onPlayerLeave?: (playerId: string) => void;
+}
+/** Handle returned by `Plot.play()`. */
+interface Game<S, I> {
+    /** Send a predicted input (wraps `Room.sendPredicted`). */
+    input(data: I, opts?: SendOptions): void;
+    /** Send a raw, non-predicted message (wraps `Room.send`). */
+    send(data: unknown, opts?: SendOptions): void;
+    /** Latest authoritative state. */
+    readonly state: S;
+    /** Local player id. */
+    readonly me: string;
+    /** Escape hatch to the low-level Room. */
+    readonly room: Room;
+    /** Stop the frame loop and leave the room. */
+    leave(): void;
+}
+
 interface PlotOptions {
     appKey: string;
     playerId: string;
     apiUrl?: string;
+    /** App id for multi-tenant routing — sent as the `X-Plot-App` header so the
+     *  server resolves THIS app (not its default APP_ID) and verifies `appKey`
+     *  against it. Required when an account hosts more than one app. */
+    appId?: string;
 }
 interface JoinOptions {
     mode?: MatchMode;
@@ -205,9 +327,20 @@ declare class Plot {
     leaderboard: (name: string) => LeaderboardClient;
     constructor(options: PlotOptions);
     private getToken;
+    /** Headers for /v1/connect: JSON + the multi-tenant X-Plot-App routing header
+     *  when an appId is configured. */
+    private connectHeaders;
     private wirePersistence;
     connect(): Promise<void>;
     join(opts: JoinOptions): Promise<Room>;
+    /**
+     * Managed entry point: join a room and wire prediction, interpolation,
+     * reconnection, and the frame loop with best-practice defaults — so a game
+     * only declares its local/remote state paths and an `onFrame` renderer. See
+     * {@link PlayOptions}. Returns a {@link Game} handle (`input`, `send`,
+     * `state`, `leave`, and `room` as the low-level escape hatch).
+     */
+    play<S, M, I = M>(opts: PlayOptions<S, M, I>): Promise<Game<S, I>>;
 }
 
 type Vec2 = {
@@ -228,4 +361,4 @@ type Quat = {
     w: number;
 };
 
-export { type FrameEvent, type InterpType, type InterpolateOpts, Plot, type PredictOpts, type PredictedEvent, type Quat, Room, type Vec2, type Vec3 };
+export { type FrameEvent, type FrameView, type Game, type InterpType, type InterpolateOpts, type PathDecl, type PlayOptions, Plot, type PredictOpts, type PredictedEvent, type Quat, Room, type SendOptions, type Vec2, type Vec3 };
