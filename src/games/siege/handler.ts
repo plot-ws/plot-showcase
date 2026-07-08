@@ -14,6 +14,12 @@ import { stepPlayer, stepWorld, type SiegeWorld } from './logic';
 /** The full authoritative state: the simulated world plus a presentation phase. */
 export type State = SiegeWorld & {
   phase: 'playing' | 'won' | 'lost';
+  /** Director bookkeeping (tick numbers), carried in the snapshot: which wave
+   *  has spawned, when the current wave cleared, and when to auto-restart after
+   *  a finished game. Optional — absent until first set. */
+  _spawned?: number;
+  _clearedAt?: number;
+  _restartAt?: number;
 };
 
 /** Messages clients may send. Only movement intents are accepted. */
@@ -94,6 +100,9 @@ export default defineRoom<State, Msg>({
 
   onMessage(player, msg, ctx: HandlerContext<State>) {
     if (msg.kind !== 'move') return;
+    // Reject non-finite direction — NaN/Infinity would freeze the player at a
+    // corrupt position (stepPlayer normalizes by a NaN magnitude).
+    if (!Number.isFinite(msg.dx) || !Number.isFinite(msg.dy)) return;
     const p = ctx.state.players[player.id];
     if (p === undefined) return;
     const dt = Number.isFinite(msg.dt) ? Math.max(0, Math.min(msg.dt, 0.1)) : 0;

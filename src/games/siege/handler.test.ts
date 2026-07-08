@@ -58,4 +58,10 @@ describe('Siege — self-healing persistent room', () => {
     handler.onTick!(ctx(s));
     expect(s.phase).toBe('won');
   });
+
+  it('rejects non-finite move input (no NaN position corruption)', () => {
+    const s = baseState({ players: { p1: { pos: { x: 5, y: 5 }, hp: 100 } } as never });
+    handler.onMessage!({ id: 'p1', joinedAt: 0 }, { kind: 'move', dx: NaN, dy: Infinity, dt: 0.05 }, ctx(s));
+    expect(s.players['p1']!.pos).toEqual({ x: 5, y: 5 }); // unchanged
+  });
 });

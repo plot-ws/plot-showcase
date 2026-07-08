@@ -13,6 +13,7 @@ import { defineRoom } from '@plot/handler';
 import type { HandlerContext } from '@plot/handler';
 import {
   MAX_ROUNDS,
+  TICKS_PER_SECOND,
   type Mode,
   type State,
   advance,
@@ -21,6 +22,28 @@ import {
   ranking,
   startMatch,
 } from './logic';
+
+/** Seconds the final scoreboard stays up before an automatic rematch. */
+const OVER_SECONDS = 8;
+
+/** Return a finished match to a clean lobby: clear the round, reset scores, and
+ *  drop players who left — keeping the still-present players for a rematch. */
+function returnToLobby(s: State): void {
+  s.phase = 'lobby';
+  s.round = 0;
+  s.prompt = undefined;
+  s.submissions = undefined;
+  s.votes = undefined;
+  s.turnOrder = undefined;
+  s.activeIdx = undefined;
+  s.word = undefined;
+  s.deadlineTick = undefined;
+  for (const id of Object.keys(s.players)) {
+    const rec = s.players[id];
+    if (!rec || !rec.present) delete s.players[id];
+    else rec.score = 0;
+  }
+}
 
 /** Client → server messages on the `event` channel. */
 export type Msg =
@@ -80,8 +103,11 @@ export default defineRoom<State, Msg>({
   },
 
   onLeave(player, ctx) {
-    const rec = ctx.state.players[player.id];
+    const s = ctx.state;
+    const rec = s.players[player.id];
     if (rec) rec.present = false;
+    // Don't leave a departed player's caption voteable with no author around.
+    if (s.submissions) delete s.submissions[player.id];
   },
 
   onMessage(player, msg, ctx) {
@@ -149,13 +175,23 @@ export default defineRoom<State, Msg>({
       }
     }
 
-    if (s.phase === 'lobby' || s.phase === 'over') return;
+    // After the results screen has been up long enough, return to a fresh
+    // lobby for a rematch (scores cleared, present players kept) instead of
+    // stranding everyone on the final scoreboard forever.
+    if (s.phase === 'over') {
+      if (deadlineReached(s)) returnToLobby(s);
+      return;
+    }
+
+    if (s.phase === 'lobby') return;
 
     if (deadlineReached(s)) {
       const next = advance(s);
       Object.assign(s, next);
       if (next.phase === 'over') {
         publishScores(ctx);
+        // Hold the results for OVER_SECONDS, then onTick returns to the lobby.
+        s.deadlineTick = s.tick + OVER_SECONDS * TICKS_PER_SECOND;
       }
     }
   },
