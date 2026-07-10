@@ -12,6 +12,8 @@ type ConnectResponse = {
     token: string;
     expiresAt: number;
     wsUrl: string;
+    assetBaseUrl?: string;
+    assetSignMode?: 'local' | 'server';
 };
 type ServerEnvelope = {
     type: 'join';
@@ -43,6 +45,11 @@ type ServerEnvelope = {
     type: 'reconnect-token';
     token: string;
     expiresAt: number;
+} | {
+    type: 'ai-chunk';
+    requestId: string;
+    npcId: string;
+    delta: string;
 } | {
     type: 'error';
     code: string;

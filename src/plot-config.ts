@@ -75,6 +75,7 @@ const GAME_APPS: Record<string, { appKey: string; appId: string }> = {
   blobs: { appKey: 'pl_pub_live_QAyEo-Vh0H3oe85uUiP_B-leg-BWB7Z2KQTlAYCPriE', appId: 'blobs' },
   party: { appKey: 'pl_pub_live_6iyGpKoJSS3TYk-xziw3MPBEmnBiKcabqP2K-FNDdDA', appId: 'party' },
   siege: { appKey: 'pl_pub_live_McaY6Kx-TtPe7zjWg-0qnbYYKGSUB8dsN_ClUSkes6A', appId: 'siege' },
+  'npc-chat': { appKey: 'pl_pub_live_N4u1yTmxmOfju6mArkywP3777WvOQLW-svrQ0KIv2-8', appId: 'npc-chat' },
 };
 
 /**

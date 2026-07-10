@@ -1,0 +1,91 @@
+.pony {
+  --pn-bg: #17130e;
+  --pn-panel: #241d14;
+  --pn-panel-2: #2f2619;
+  --pn-accent: #f5c451;
+  --pn-text: #f3ead6;
+  --pn-muted: #c2b393;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  color: var(--pn-text);
+  background: radial-gradient(1200px 600px at 50% -10%, #322613, var(--pn-bg));
+  min-height: 100%;
+  box-sizing: border-box;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.pony * { box-sizing: border-box; }
+
+.pony-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pony-title { font-size: 20px; font-weight: 800; letter-spacing: 0.3px; }
+.pony-sub { font-size: 13px; color: var(--pn-muted); }
+
+.pony-log {
+  flex: 1;
+  min-height: 320px;
+  max-height: 62vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  background: var(--pn-panel);
+  border: 1px solid #3a2f1e;
+  border-radius: 12px;
+}
+
+.pony-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 78%;
+}
+.pony-msg.me { align-self: flex-end; align-items: flex-end; }
+.pony-msg.them, .pony-msg.npc { align-self: flex-start; }
+
+.pony-who { font-size: 11px; color: var(--pn-muted); padding: 0 4px; }
+.pony-text {
+  padding: 9px 13px;
+  border-radius: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.pony-msg.me .pony-text { background: var(--pn-accent); color: #241d14; border-bottom-right-radius: 4px; }
+.pony-msg.them .pony-text { background: var(--pn-panel-2); border-bottom-left-radius: 4px; }
+.pony-msg.npc .pony-text {
+  background: #1c2b1c;
+  border: 1px solid #2f4a2f;
+  color: #d8f0d8;
+  border-bottom-left-radius: 4px;
+}
+
+.pony-form { display: flex; gap: 10px; }
+.pony-input {
+  flex: 1;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #3a2f1e;
+  background: var(--pn-panel);
+  color: var(--pn-text);
+  font-size: 15px;
+}
+.pony-input:focus { outline: none; border-color: var(--pn-accent); }
+.pony-input:disabled { opacity: 0.5; }
+.pony-send {
+  padding: 12px 20px;
+  border-radius: 10px;
+  border: none;
+  background: var(--pn-accent);
+  color: #241d14;
+  font-weight: 700;
+  cursor: pointer;
+}
+.pony-send:disabled { opacity: 0.5; cursor: default; }
