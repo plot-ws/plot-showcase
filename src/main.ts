@@ -14,8 +14,9 @@ import { openRoomJoin } from './shell/overlays';
 import blobs from './games/blobs';
 import party from './games/party';
 import siege from './games/siege';
+import npcChat from './games/npc-chat';
 
-const GAMES: GameModule[] = [blobs, party, siege];
+const GAMES: GameModule[] = [blobs, party, siege, npcChat];
 
 const app = document.getElementById('app') as HTMLElement;
 const config = getPlotConfig();
