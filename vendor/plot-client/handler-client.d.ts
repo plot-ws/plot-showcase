@@ -1,4 +1,4 @@
-import { Player, RoomDefinition } from './handler';
+import { Player, RoomDefinition } from '@plot/handler';
 
 type RunHandlerCtx = {
     state: unknown;
@@ -73,6 +73,9 @@ declare class CorrectionTrack {
     private hasRecord;
     constructor(opts: CorrectionOpts);
     record(drift: Value, now: number): void;
+    /** Drop any in-flight correction immediately (used when a drift exceeds the
+     *  snap threshold — the caller snaps instead of easing). */
+    reset(): void;
     read(now: number): Value;
 }
 

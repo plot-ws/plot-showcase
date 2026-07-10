@@ -1,4 +1,4 @@
-import { Channel, Profile, PeriodOverride, LeaderboardEntry } from './protocol';
+import { Channel, Profile, PeriodOverride, LeaderboardEntry } from '@plot/protocol';
 
 /**
  * Read-only view of the world at a past timestamp.
@@ -40,6 +40,89 @@ interface ReplayApi {
         data: unknown;
     }): void;
 }
+interface AssetMeta {
+    path: string;
+    hash: string;
+    size: number;
+    contentType: string;
+    visibility: 'public' | 'private';
+}
+interface AssetsApi {
+    /** Public, immutable content-hash CDN URL. Synchronous, offline (built from
+     *  the seeded manifest). Throws if the path is unknown or private (use
+     *  `signedUrl`). */
+    url(path: string): string;
+    /** Short-lived signed URL for a private asset (ttl seconds, clamped to an app
+     *  ceiling). Resolves via local HMAC for managed/proxy apps. */
+    signedUrl(path: string, opts?: {
+        ttl?: number;
+    }): Promise<string>;
+    /** Manifest read from the seeded map — no I/O. */
+    list(prefix?: string): Promise<AssetMeta[]>;
+}
+/** The completion of an NPC line requested via `ctx.ai.npc(id).say()`. Delivered
+ *  later via the room's `onAiResult(result, ctx)` — never returned inline. */
+interface AiResult {
+    requestId: string;
+    npcId: string;
+    from: string;
+    /** The generated line, or '' when `error` is set. */
+    text: string;
+    usage?: {
+        inputTokens: number;
+        outputTokens: number;
+        cached: boolean;
+    };
+    /** `timeout` = the request was in flight when the room was evicted and could
+     *  not complete; the reaper delivered this so your handler never hangs.
+     *  `blocked` = the generated line failed the (opt-in) moderation filter. */
+    error?: 'rate_limited' | 'quota_exceeded' | 'disabled' | 'model_error' | 'timeout' | 'blocked';
+    /** Tool calls the NPC requested (when `say({ tools })` was used). Present
+     *  instead of `text` when the model chose to call a tool. */
+    toolCalls?: AiToolCall[];
+}
+/** A function/tool the NPC decided to invoke. Your `onAiResult` executes it and
+ *  may continue the exchange with another `say()`. */
+interface AiToolCall {
+    /** The tool name (matches one you passed in `say({ tools })`). */
+    name: string;
+    /** Arguments the model produced, parsed from its JSON. */
+    arguments: Record<string, unknown>;
+}
+/** A tool the NPC may call, declared per `say()`. The model is told the name,
+ *  description, and JSON-schema parameters; if it calls the tool, the call
+ *  arrives on `onAiResult.toolCalls` for your handler to execute. */
+interface AiToolDef {
+    name: string;
+    description: string;
+    /** JSON Schema for the arguments object (as Workers AI expects). */
+    parameters: Record<string, unknown>;
+}
+interface NpcHandle {
+    /** Request one in-character NPC line. Records an intent and resolves with a
+     *  requestId — it does NOT return the line; the completion arrives later via
+     *  `onAiResult` (matching requestId). maxTokens is clamped server-side.
+     *
+     *  - `stream: true` streams the line to the room's players as it generates
+     *    (an `ai-chunk` message per delta); the final `onAiResult` still fires.
+     *  - `tools` lets the NPC call your game functions — a chosen call arrives on
+     *    `onAiResult.toolCalls` instead of `text`. */
+    say(input: {
+        from: string;
+        text: string;
+        conversationKey?: string;
+        maxTokens?: number;
+        stream?: boolean;
+        tools?: AiToolDef[];
+    }): Promise<{
+        requestId: string;
+    }>;
+    /** Reset short-term memory for a conversation (default key = the player id). */
+    forget(conversationKey?: string): Promise<void>;
+}
+interface AiApi {
+    npc(id: string): NpcHandle;
+}
 interface HandlerContext<S> {
     state: S;
     roomCode: string;
@@ -68,6 +151,8 @@ interface HandlerContext<S> {
     leaderboard: (name: string) => LeaderboardHandle;
     save: SaveApi;
     replay: ReplayApi;
+    assets: AssetsApi;
+    ai: AiApi;
     /**
      * Run `cb` against the world state at `targetTs` (clamped to the
      * server's 500ms rewind horizon). Use this to validate hits or other
@@ -116,7 +201,13 @@ interface RoomDefinition<S, M = unknown> {
      * Workers-for-Platforms isolate boundary).
      */
     onTimer?: (payload: unknown, ctx: HandlerContext<S>) => void | Promise<void>;
+    /**
+     * Fired when an NPC completion requested via `ctx.ai.npc(id).say()` is ready.
+     * Delivered as a fresh RPC (like onTimer) — the originating say() call returned
+     * a requestId long before the model finished. `result.requestId` matches.
+     */
+    onAiResult?: (result: AiResult, ctx: HandlerContext<S>) => void | Promise<void>;
 }
 declare function defineRoom<S, M = unknown>(def: RoomDefinition<S, M>): RoomDefinition<S, M>;
 
-export { type ChannelConfig, type ChannelsConfig, type HandlerContext, HandlerReject, type LeaderboardHandle, PersistenceError, type Player, type ProfileApi, type ReplayApi, type RewoundContext, type RoomDefinition, type SaveApi, defineRoom };
+export { type AiApi, type AiResult, type AssetMeta, type AssetsApi, type ChannelConfig, type ChannelsConfig, type HandlerContext, HandlerReject, type LeaderboardHandle, type NpcHandle, PersistenceError, type Player, type ProfileApi, type ReplayApi, type RewoundContext, type RoomDefinition, type SaveApi, defineRoom };
