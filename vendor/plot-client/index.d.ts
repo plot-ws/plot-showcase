@@ -1,7 +1,7 @@
 import { QueueEntry, CorrectionType } from '@plot/handler-client';
 export { CorrectionType } from '@plot/handler-client';
 import { RoomDefinition } from '@plot/handler';
-import { ClientEnvelope, ServerEnvelope, Channel, Profile, LeaderboardEntry, MatchMode } from '@plot/protocol';
+import { ClientEnvelope, ServerEnvelope, Channel, Profile, LeaderboardEntry, PlayerIdentity, PlayerSessionResponse, MatchMode } from '@plot/protocol';
 export * from '@plot/protocol';
 export { CHANNELS, DEFAULT_CHANNEL, isChannel } from '@plot/protocol';
 
@@ -334,6 +334,74 @@ declare class AssetClient {
     }): Promise<string>;
 }
 
+type Stored = {
+    sessionToken: string;
+    playerId: string;
+    kind: 'anonymous' | 'registered';
+    methods: string[];
+};
+declare class PlayerSessionStore {
+    private store;
+    private appKey;
+    constructor(store: LocalStore, appKey: string);
+    private key;
+    load(): Stored | null;
+    save(s: Stored): void;
+    clear(): void;
+}
+declare class AuthClient {
+    private apiUrl;
+    private appKey;
+    private appId;
+    private store;
+    private onChange?;
+    constructor(apiUrl: string, appKey: string, appId: string, store: PlayerSessionStore, onChange?: ((id: PlayerIdentity | null) => void) | undefined);
+    current(): PlayerIdentity | null;
+    isAuthenticated(): boolean;
+    getSessionToken(): string | null;
+    anonymous(): Promise<PlayerIdentity>;
+    logout(): Promise<void>;
+    /** Exchange the durable session for a short-lived connect assertion. Returns null when not signed in. */
+    mintIdentityToken(): Promise<string | null>;
+    register(opts: {
+        email: string;
+        password: string;
+        turnstileToken?: string;
+    }): Promise<PlayerIdentity>;
+    login(opts: {
+        email: string;
+        password: string;
+    }): Promise<PlayerIdentity>;
+    /** Upgrade the current (anonymous) session by attaching a password. The durable
+     *  session token is preserved; the account becomes 'registered'. */
+    link(opts: {
+        email: string;
+        password: string;
+    }): Promise<PlayerIdentity>;
+    /** URL to send the browser to for Discord OAuth. On return, the callback appends
+     *  `#session=...&playerId=...` (or `#error=...`) — pass that to completeFromRedirect. */
+    discordAuthUrl(redirect: string): string;
+    /** Parse the `#session=...&playerId=...` fragment the OAuth callback appended and
+     *  store it. Returns null (no throw) when the fragment carries an error instead. */
+    completeFromRedirect(hash: string): PlayerIdentity | null;
+    /** Internal: persist a session response and notify. (register/login/link in Phase 3 reuse this.) */
+    persist(r: PlayerSessionResponse, methods: string[]): PlayerIdentity;
+}
+
+/** Client access to the managed per-player key/value store. Reads work for the
+ *  authenticated player; writes only succeed on keys the app has marked
+ *  client-writable (otherwise the server returns 403). */
+declare class PlayerDataClient {
+    private apiUrl;
+    private tokenGetter;
+    constructor(apiUrl: string, tokenGetter: () => string);
+    private h;
+    get<T = unknown>(key: string): Promise<T | null>;
+    getAll(): Promise<Record<string, unknown>>;
+    set(key: string, value: unknown): Promise<void>;
+    delete(key: string): Promise<void>;
+}
+
 /**
  * Managed netcode layer.
  *
@@ -458,10 +526,16 @@ declare class Plot {
     save: SaveClient;
     leaderboard: (name: string) => LeaderboardClient;
     assets: AssetClient;
+    auth: AuthClient;
+    playerData: PlayerDataClient;
     constructor(options: PlotOptions);
     /** The /v1/connect request body. Includes the developer JWT as `token` when a
      *  `playerToken` is configured (the server derives the player id from it). */
     private connectBody;
+    /** Resolve the managed identity for a /v1/connect: mint a short-lived assertion
+     *  from the durable auth session when signed in. Empty when there is no session
+     *  (the legacy playerId/playerToken path then applies). */
+    private resolveIdentity;
     /** Player id for keying local session storage. Falls back to the token when
      *  no explicit playerId is set (keeps a stable-per-token key). */
     private get playerKey();
@@ -500,4 +574,4 @@ type Quat = {
     w: number;
 };
 
-export { AssetClient, type AssetMeta, type FrameEvent, type FrameView, type Game, type InterpType, type InterpolateOpts, type LocalStore, MemoryStore, type PathDecl, type PlayOptions, Plot, type PredictOpts, type PredictedEvent, type Quat, Room, type SendOptions, type SessionState, SessionStore, type Vec2, type Vec3, WebStorageStore, createLocalStore, sessionKey };
+export { AssetClient, type AssetMeta, AuthClient, type FrameEvent, type FrameView, type Game, type InterpType, type InterpolateOpts, type LocalStore, MemoryStore, type PathDecl, type PlayOptions, PlayerDataClient, PlayerSessionStore, Plot, type PredictOpts, type PredictedEvent, type Quat, Room, type SendOptions, type SessionState, SessionStore, type Vec2, type Vec3, WebStorageStore, createLocalStore, sessionKey };

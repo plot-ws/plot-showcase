@@ -5,10 +5,15 @@
  * AI flow lives on the server (`ctx.ai.npc().say()` → the room runs inference →
  * `onAiResult`); the client just sends a `say` message and renders the reply.
  *
- * Cost shape: tickRate 0 — this is a chat room, not a simulation, so there is NO
- * game loop. The room only wakes on a player message and hibernates between
- * them (zero idle cost). Each reply is one billed "AI message"; per-player rate
- * limits, the app's monthly cap, and moderation are enforced server-side.
+ * Cost shape: a low tickRate (5 Hz) drives the platform's rules-based Filler AI
+ * so a few "regulars" drift in and chatter ambiently alongside Bram, making the
+ * tavern feel lived-in even with one traveller present. Filler is ZERO-token
+ * (rules-based presence bots run on the room's in-memory tick — no LLM, no
+ * ai_usage, no durable alarm/storage writes; see packages/server/src/ai/filler.ts).
+ * The only billed cost is still Bram's LLM replies (one "AI message" each);
+ * per-player rate limits, the monthly cap, and moderation are enforced
+ * server-side. The idle-input watchdog stops the tick (and clears the bots) a
+ * few minutes after the last real message, so an empty tavern costs nothing.
  */
 import { defineRoom } from '@plot/handler';
 
@@ -42,7 +47,12 @@ export const handler = defineRoom<TavernState, ChatMsg>({
     // Chat is reliable + ordered; nothing is high-frequency here.
     event: { reliable: true, ordered: true, rateLimit: { perPlayer: 4, perSeconds: 10 } },
   },
-  tickRate: 0,
+  // A gentle tick so the platform's Filler AI "regulars" can drift in and chat
+  // ambiently. There is no onTick handler — the room simulates nothing; the tick
+  // only exists to let the server reconcile filler presence + ambient chatter.
+  // 5 Hz is well under the starter tier's 20 Hz cap and keeps idle cost minimal
+  // (the watchdog parks the tick after the last real message).
+  tickRate: 5,
 
   onJoin(player, ctx) {
     ctx.sendTo(player.id, 'event', {

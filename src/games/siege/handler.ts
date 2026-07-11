@@ -92,10 +92,20 @@ export default defineRoom<State, Msg>({
 
   onJoin(player, ctx: HandlerContext<State>) {
     const index = Object.keys(ctx.state.players).length;
-    // First player into a room starts a fresh siege — otherwise they'd inherit
-    // a persistent room's stale/finished state (e.g. a base left destroyed).
-    if (index === 0) resetWorld(ctx.state);
-    ctx.state.players[player.id] = { pos: spawnPlayerPos(index), hp: 100 };
+    // Start a fresh siege when a player joins into a room that isn't actively
+    // playing: either the first player into a room (index 0), OR anyone joining
+    // a room parked on a WIN/DEFEAT result. A persistent room can freeze on a
+    // terminal phase — the auto-restart only runs while the tick loop is alive,
+    // and the loop stops once the room empties (a zero-socket room does not
+    // tick), so a `won`/`lost` snapshot can be durable across an empty period.
+    // Gating the reset on `index === 0` alone left the next joiner staring at
+    // "DEFEAT — base destroyed" whenever a stale player record lingered
+    // (abnormal drop still in its grace window, or a phantom socket), making the
+    // demo look "instantly over" on join. Resetting on any non-playing phase is
+    // safe: an in-progress (`playing`) room is never reset by a newcomer.
+    if (index === 0 || ctx.state.phase !== 'playing') resetWorld(ctx.state);
+    const spawnIndex = Object.keys(ctx.state.players).length;
+    ctx.state.players[player.id] = { pos: spawnPlayerPos(spawnIndex), hp: 100 };
   },
 
   onMessage(player, msg, ctx: HandlerContext<State>) {

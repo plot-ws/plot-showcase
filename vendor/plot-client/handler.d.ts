@@ -123,6 +123,24 @@ interface NpcHandle {
 interface AiApi {
     npc(id: string): NpcHandle;
 }
+interface AccountsApi {
+    /** The player's managed account, or null when identity is off / unknown. */
+    get(playerId: string): Promise<{
+        playerId: string;
+        kind: 'anonymous' | 'registered';
+        status: 'active' | 'banned';
+        methods: string[];
+    } | null>;
+    /** Server-authoritative per-player key/value store (durable, anti-cheat). */
+    data(playerId: string): {
+        get<T = unknown>(key: string): Promise<T | null>;
+        getAll(): Promise<Record<string, unknown>>;
+        set(key: string, value: unknown): Promise<void>;
+        delete(key: string): Promise<void>;
+    };
+    /** Ban a player: flips account status and revokes their sessions. */
+    ban(playerId: string, reason?: string): Promise<void>;
+}
 interface HandlerContext<S> {
     state: S;
     roomCode: string;
@@ -153,6 +171,9 @@ interface HandlerContext<S> {
     replay: ReplayApi;
     assets: AssetsApi;
     ai: AiApi;
+    /** Managed player accounts: identity, server-authoritative per-player data, and ban.
+     *  (Distinct from `players`, which is the live in-room roster.) */
+    accounts: AccountsApi;
     /**
      * Run `cb` against the world state at `targetTs` (clamped to the
      * server's 500ms rewind horizon). Use this to validate hits or other

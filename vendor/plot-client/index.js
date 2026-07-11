@@ -1097,6 +1097,17 @@ function makeCtx(input) {
     ai: {
       npc: () => ({ say: throwClient("ai.say"), forget: throwClient("ai.forget") })
     },
+    // Player accounts/data are server-authoritative; prediction never touches them.
+    accounts: {
+      get: throwClient("accounts.get"),
+      data: () => ({
+        get: throwClient("accounts.data.get"),
+        getAll: throwClient("accounts.data.getAll"),
+        set: throwClient("accounts.data.set"),
+        delete: throwClient("accounts.data.delete")
+      }),
+      ban: throwClient("accounts.ban")
+    },
     rewindTo: () => throwClient("rewindTo")()
   };
   return ctx;
@@ -1871,6 +1882,146 @@ var AssetClient = class {
   }
 };
 
+// src/persistence/auth.ts
+var PlayerSessionStore = class {
+  constructor(store, appKey) {
+    this.store = store;
+    this.appKey = appKey;
+  }
+  key() {
+    return `plot:player-session:${this.appKey}`;
+  }
+  load() {
+    const raw = this.store.get(this.key());
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  save(s) {
+    this.store.set(this.key(), JSON.stringify(s));
+  }
+  clear() {
+    this.store.remove(this.key());
+  }
+};
+var headers = (appId) => ({ "content-type": "application/json", "X-Plot-App": appId });
+var AuthClient = class {
+  constructor(apiUrl, appKey, appId, store, onChange) {
+    this.apiUrl = apiUrl;
+    this.appKey = appKey;
+    this.appId = appId;
+    this.store = store;
+    this.onChange = onChange;
+  }
+  current() {
+    const s = this.store.load();
+    return s ? { playerId: s.playerId, kind: s.kind, methods: s.methods } : null;
+  }
+  isAuthenticated() {
+    return this.current()?.kind === "registered";
+  }
+  getSessionToken() {
+    return this.store.load()?.sessionToken ?? null;
+  }
+  async anonymous() {
+    const existing = this.current();
+    if (existing) return existing;
+    const res = await fetch(`${this.apiUrl}/v1/players/anonymous`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey }) });
+    if (!res.ok) throw new Error(`auth.anonymous failed: ${res.status}`);
+    return this.persist(await res.json(), []);
+  }
+  async logout() {
+    const token = this.getSessionToken();
+    if (token) await fetch(`${this.apiUrl}/v1/players/logout`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey, sessionToken: token }) });
+    this.store.clear();
+    this.onChange?.(null);
+  }
+  /** Exchange the durable session for a short-lived connect assertion. Returns null when not signed in. */
+  async mintIdentityToken() {
+    const token = this.getSessionToken();
+    if (!token) return null;
+    const res = await fetch(`${this.apiUrl}/v1/players/token`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey, sessionToken: token }) });
+    if (!res.ok) return null;
+    return (await res.json()).token;
+  }
+  async register(opts) {
+    const res = await fetch(`${this.apiUrl}/v1/players/register`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey, ...opts }) });
+    if (!res.ok) throw new Error(`auth.register failed: ${res.status}`);
+    return this.persist(await res.json(), ["password"]);
+  }
+  async login(opts) {
+    const res = await fetch(`${this.apiUrl}/v1/players/login`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey, ...opts }) });
+    if (!res.ok) throw new Error(`auth.login failed: ${res.status}`);
+    const r = await res.json();
+    return this.persist(r, r.methods ?? ["password"]);
+  }
+  /** Upgrade the current (anonymous) session by attaching a password. The durable
+   *  session token is preserved; the account becomes 'registered'. */
+  async link(opts) {
+    const res = await fetch(`${this.apiUrl}/v1/players/link`, { method: "POST", headers: headers(this.appId), body: JSON.stringify({ appKey: this.appKey, sessionToken: this.getSessionToken(), ...opts }) });
+    if (!res.ok) throw new Error(`auth.link failed: ${res.status}`);
+    const cur = this.store.load();
+    if (cur) this.store.save({ ...cur, kind: "registered", methods: [.../* @__PURE__ */ new Set([...cur.methods, "password"])] });
+    const id = this.current();
+    if (id) this.onChange?.(id);
+    return id ?? { playerId: "", kind: "registered", methods: ["password"] };
+  }
+  /** URL to send the browser to for Discord OAuth. On return, the callback appends
+   *  `#session=...&playerId=...` (or `#error=...`) — pass that to completeFromRedirect. */
+  discordAuthUrl(redirect) {
+    return `${this.apiUrl}/v1/players/oauth/discord/start?appId=${encodeURIComponent(this.appId)}&redirect=${encodeURIComponent(redirect)}`;
+  }
+  /** Parse the `#session=...&playerId=...` fragment the OAuth callback appended and
+   *  store it. Returns null (no throw) when the fragment carries an error instead. */
+  completeFromRedirect(hash) {
+    const p = new URLSearchParams(hash.replace(/^#/, ""));
+    const session = p.get("session");
+    const playerId = p.get("playerId");
+    if (!session || !playerId) return null;
+    return this.persist({ sessionToken: session, playerId, expiresAt: 0, kind: "registered" }, ["oauth_discord"]);
+  }
+  /** Internal: persist a session response and notify. (register/login/link in Phase 3 reuse this.) */
+  persist(r, methods) {
+    this.store.save({ sessionToken: r.sessionToken, playerId: r.playerId, kind: r.kind, methods });
+    const id = { playerId: r.playerId, kind: r.kind, methods };
+    this.onChange?.(id);
+    return id;
+  }
+};
+
+// src/persistence/player-data.ts
+var PlayerDataClient = class {
+  constructor(apiUrl, tokenGetter) {
+    this.apiUrl = apiUrl;
+    this.tokenGetter = tokenGetter;
+  }
+  h() {
+    return { "content-type": "application/json", authorization: `Bearer ${this.tokenGetter()}` };
+  }
+  async get(key) {
+    const res = await fetch(`${this.apiUrl}/v1/players/data/${encodeURIComponent(key)}`, { headers: this.h() });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`playerData.get failed: ${res.status}`);
+    return (await res.json()).value;
+  }
+  async getAll() {
+    const res = await fetch(`${this.apiUrl}/v1/players/data`, { headers: this.h() });
+    if (!res.ok) throw new Error(`playerData.getAll failed: ${res.status}`);
+    return res.json();
+  }
+  async set(key, value) {
+    const res = await fetch(`${this.apiUrl}/v1/players/data/${encodeURIComponent(key)}`, { method: "PUT", headers: this.h(), body: JSON.stringify({ value }) });
+    if (!res.ok) throw new Error(`playerData.set failed: ${res.status}`);
+  }
+  async delete(key) {
+    const res = await fetch(`${this.apiUrl}/v1/players/data/${encodeURIComponent(key)}`, { method: "DELETE", headers: this.h() });
+    if (!res.ok) throw new Error(`playerData.delete failed: ${res.status}`);
+  }
+};
+
 // src/play.ts
 function resolvePath2(path, me) {
   return path.replaceAll("{me}", me);
@@ -2041,26 +2192,38 @@ var Plot = class {
   save;
   leaderboard;
   assets;
+  auth;
+  playerData;
   constructor(options) {
-    if (!options.playerId && !options.playerToken) {
-      throw new Error("Plot: supply a playerId or a playerToken");
-    }
     this.options = options;
+    const apiUrl = options.apiUrl ?? DEFAULT_API_URL;
+    const store = createLocalStore(options.store);
+    this.auth = new AuthClient(apiUrl, options.appKey, options.appId ?? "", new PlayerSessionStore(store, options.appKey));
   }
   /** The /v1/connect request body. Includes the developer JWT as `token` when a
    *  `playerToken` is configured (the server derives the player id from it). */
-  connectBody() {
+  connectBody(identity = {}) {
     const body = {
       appKey: this.options.appKey,
-      playerId: this.options.playerId ?? ""
+      playerId: identity.playerId ?? this.options.playerId ?? ""
     };
-    if (this.options.playerToken) body.token = this.options.playerToken;
+    const token = identity.token ?? this.options.playerToken;
+    if (token) body.token = token;
     return body;
+  }
+  /** Resolve the managed identity for a /v1/connect: mint a short-lived assertion
+   *  from the durable auth session when signed in. Empty when there is no session
+   *  (the legacy playerId/playerToken path then applies). */
+  async resolveIdentity() {
+    const id = this.auth?.current();
+    if (!id) return {};
+    const token = await this.auth.mintIdentityToken();
+    return { token: token ?? void 0, playerId: id.playerId };
   }
   /** Player id for keying local session storage. Falls back to the token when
    *  no explicit playerId is set (keeps a stable-per-token key). */
   get playerKey() {
-    return this.options.playerId ?? this.options.playerToken ?? "anon";
+    return this.auth?.current()?.playerId ?? this.options.playerId ?? this.options.playerToken ?? "anon";
   }
   getToken() {
     if (!this.currentToken) throw new Error("not connected \u2014 call connect() or join() first");
@@ -2079,13 +2242,15 @@ var Plot = class {
     this.save = new SaveClient(apiUrl, tg);
     this.leaderboard = (name) => new LeaderboardClient(apiUrl, name, tg);
     this.assets = new AssetClient(apiUrl, tg, () => this.assetBaseUrl);
+    this.playerData = new PlayerDataClient(apiUrl, tg);
   }
   async connect() {
     const apiUrl = this.options.apiUrl ?? DEFAULT_API_URL;
+    const identity = await this.resolveIdentity();
     const res = await fetch(`${apiUrl}/v1/connect`, {
       method: "POST",
       headers: this.connectHeaders(),
-      body: JSON.stringify(this.connectBody())
+      body: JSON.stringify(this.connectBody(identity))
     });
     if (!res.ok) throw new Error(`connect failed: ${res.status}`);
     const conn = await res.json();
@@ -2095,7 +2260,7 @@ var Plot = class {
   }
   async join(opts) {
     const apiUrl = this.options.apiUrl ?? DEFAULT_API_URL;
-    const body = this.connectBody();
+    const body = this.connectBody(await this.resolveIdentity());
     const cres = await fetch(`${apiUrl}/v1/connect`, {
       method: "POST",
       headers: this.connectHeaders(),
@@ -2122,7 +2287,7 @@ var Plot = class {
       const rr = await fetch(`${apiUrl}/v1/connect`, {
         method: "POST",
         headers: this.connectHeaders(),
-        body: JSON.stringify(body)
+        body: JSON.stringify(this.connectBody(await this.resolveIdentity()))
       });
       if (!rr.ok) throw new Error(`reconnect failed: ${rr.status}`);
       const conn = await rr.json();
@@ -2156,7 +2321,10 @@ var Plot = class {
 };
 export {
   AssetClient,
+  AuthClient,
   MemoryStore,
+  PlayerDataClient,
+  PlayerSessionStore,
   Plot,
   Room,
   SessionStore,
