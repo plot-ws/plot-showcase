@@ -69,6 +69,17 @@ type PlayerJWTClaims = {
     exp: number;
     iat: number;
 };
+type PlayerIdentity = {
+    playerId: string;
+    kind: 'anonymous' | 'registered';
+    methods: string[];
+};
+type PlayerSessionResponse = {
+    playerId: string;
+    sessionToken: string;
+    expiresAt: number;
+    kind: 'anonymous' | 'registered';
+};
 
 type MatchMode = 'quick' | 'ranked' | 'code' | 'lobby';
 type MatchmakeRequest = {
@@ -112,4 +123,4 @@ type PeriodOverride = 'daily' | 'weekly' | 'monthly' | 'alltime';
 declare const SCHEMA_VERSION = "v1b.0";
 declare const HANDSHAKE_HEADER = "X-Plot-Protocol";
 
-export { CHANNELS, type Channel, type ClientEnvelope, type ConnectRequest, type ConnectResponse, DEFAULT_CHANNEL, HANDSHAKE_HEADER, type LeaderboardEntry, type MatchMode, type MatchmakeRequest, type MatchmakeResponse, type OpenRoomEntry, type PeriodOverride, type PlayerJWTClaims, type Profile, SCHEMA_VERSION, type ServerEnvelope, isChannel };
+export { CHANNELS, type Channel, type ClientEnvelope, type ConnectRequest, type ConnectResponse, DEFAULT_CHANNEL, HANDSHAKE_HEADER, type LeaderboardEntry, type MatchMode, type MatchmakeRequest, type MatchmakeResponse, type OpenRoomEntry, type PeriodOverride, type PlayerIdentity, type PlayerJWTClaims, type PlayerSessionResponse, type Profile, SCHEMA_VERSION, type ServerEnvelope, isChannel };
