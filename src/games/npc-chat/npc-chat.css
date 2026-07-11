@@ -48,7 +48,7 @@
   max-width: 78%;
 }
 .pony-msg.me { align-self: flex-end; align-items: flex-end; }
-.pony-msg.them, .pony-msg.npc { align-self: flex-start; }
+.pony-msg.them, .pony-msg.npc, .pony-msg.regular { align-self: flex-start; }
 
 .pony-who { font-size: 11px; color: var(--pn-muted); padding: 0 4px; }
 .pony-text {
@@ -64,6 +64,16 @@
   background: #1c2b1c;
   border: 1px solid #2f4a2f;
   color: #d8f0d8;
+  border-bottom-left-radius: 4px;
+}
+/* "Regulars" — Filler AI presence bots. Dim, italic background chatter so they
+   read as ambient patrons and never compete with Bram or real travellers. */
+.pony-msg.regular { max-width: 68%; opacity: 0.72; }
+.pony-msg.regular .pony-text {
+  background: transparent;
+  border: 1px dashed #4a3c26;
+  color: var(--pn-muted);
+  font-style: italic;
   border-bottom-left-radius: 4px;
 }
 

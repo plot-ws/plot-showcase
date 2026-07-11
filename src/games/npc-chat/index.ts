@@ -6,6 +6,13 @@
  * pure chat UI. Bram's replies stream in token-by-token via the `npcChunk`
  * event (from `say({ stream: true })`), with the final authoritative line on the
  * `event` channel.
+ *
+ * A few "regulars" also drift through — these are the platform's rules-based
+ * Filler AI presence bots (`bot_`-prefixed players). They cost ZERO LLM tokens:
+ * their ambient chatter arrives as plain `chat`-channel messages ({ text }) and
+ * their comings/goings as `join`/`leave` presence, all driven server-side. We
+ * render them as muted patron bubbles so the tavern feels lived-in without
+ * spending anything beyond Bram's replies.
  */
 import './npc-chat.css';
 import { Plot, type Room } from '@plot/client';
@@ -62,6 +69,15 @@ function mountPony(host: HTMLElement, config: PlotConfig, roomCode: string): () 
   // Track the in-flight streamed NPC bubble so npcChunk deltas append to it.
   let streamingBubble: HTMLElement | null = null;
 
+  // "Regulars" = the platform's Filler AI presence bots (bot_-prefixed ids).
+  const isRegular = (id: string): boolean => id.startsWith('bot_');
+  const regulars = new Set<string>();
+  const baseSub = (): string => `You are ${nameFor(me)} · room ${roomCode}`;
+  function refreshSub(): void {
+    const n = regulars.size;
+    sub.textContent = n > 0 ? `${baseSub()} · ${n} regular${n === 1 ? '' : 's'} by the fire` : baseSub();
+  }
+
   const atBottom = (): boolean => logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
   const scroll = (was: boolean): void => { if (was) logEl.scrollTop = logEl.scrollHeight; };
 
@@ -94,12 +110,19 @@ function mountPony(host: HTMLElement, config: PlotConfig, roomCode: string): () 
       }).join({ mode: 'code', roomCode });
       if (disposed) { room.leave(); return; }
 
-      sub.textContent = `You are ${nameFor(me)} · room ${roomCode}`;
+      refreshSub();
       input.disabled = false;
       sendBtn.disabled = false;
       input.focus();
 
       room.on('message', (e) => {
+        // Filler "regulars" chatter arrives as a plain chat-channel line from a
+        // bot_ id (no NpcEvent `kind`). Render it as a muted patron bubble.
+        if (isRegular(e.from) && e.channel === 'chat') {
+          const text = (e.data as { text?: unknown } | null)?.text;
+          if (typeof text === 'string' && text) bubble('regular', nameFor(e.from), text);
+          return;
+        }
         const ev = e.data as NpcEvent;
         if (!ev || typeof ev !== 'object') return;
         if (ev.kind === 'player') {
@@ -115,6 +138,18 @@ function mountPony(host: HTMLElement, config: PlotConfig, roomCode: string): () 
         }
       });
 
+      // Regulars drifting in/out — update the "N regulars by the fire" subline.
+      room.on('join', ({ playerId }) => {
+        if (!isRegular(playerId)) return;
+        regulars.add(playerId);
+        refreshSub();
+      });
+      room.on('leave', ({ playerId }) => {
+        if (!isRegular(playerId)) return;
+        regulars.delete(playerId);
+        refreshSub();
+      });
+
       // Streamed tokens: append each delta to the current Bram bubble.
       room.on('npcChunk', ({ delta }) => {
         const was = atBottom();
@@ -125,9 +160,11 @@ function mountPony(host: HTMLElement, config: PlotConfig, roomCode: string): () 
       });
 
       room.on('disconnect', ({ willRetry }) => {
+        // A fresh room has no bots yet; clear so the subline is accurate on retry.
+        regulars.clear();
         sub.textContent = willRetry ? 'reconnecting…' : 'disconnected';
       });
-      room.on('reconnect', () => { sub.textContent = `You are ${nameFor(me)} · room ${roomCode}`; });
+      room.on('reconnect', () => { refreshSub(); });
     } catch {
       sub.textContent = 'could not reach the tavern — try again';
     }
